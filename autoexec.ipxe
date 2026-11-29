@@ -8,6 +8,15 @@
 # is not a variant any more: it is how they boot. A site changes its boot logic
 # by editing this file, with no toolchain and no rebuild.
 #
+# A UEFI PXEv6 boot never reads this file. iPXE caches only an IPv4 firmware
+# DHCP packet (efi_cachedhcp.c refuses UsingIpv6), so it has no current
+# working URI and efi_autoexec_network() gives up. iPXE then autoboots: it
+# configures every address family and boots ${filename}, which comes from the
+# DHCPv4 answer when there is one. So the DHCP server must give iPXE's own
+# request (user class iPXE) default.ipxe, and default.ipxe chooses IPv6 when
+# iPXE configured IPv6 itself. Nothing below runs on that path, the :ipv6 step
+# included.
+#
 # The installer hard-links one copy into every directory holding an EFI binary
 # -- the TFTP root, i386-efi/, arm64-efi/ and the secureboot/ tree -- so there
 # is exactly one script however many paths reach it. efi_autoexec_network()
