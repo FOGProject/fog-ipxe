@@ -18,10 +18,23 @@
 # still wins.
 [[ -z $fogprogramdir && -r /etc/fog/fog.conf ]] && . /etc/fog/fog.conf
 [[ -z $fogprogramdir ]] && fogprogramdir="/opt/fog"
+#
+# Without an argument, take the first readable root CA certificate. FOG 1.6
+# keeps it in the PKI tree's root zone (FOGProject/fogproject#2336), reached
+# through ${fogprogramdir}/pki or /etc/fog/pki. Older servers kept it under
+# the snapin folder, so that path stays as the last fallback.
 if [[ -r $1 ]]; then
   cert=$1
-elif [[ -r ${fogprogramdir%/}/snapins/ssl/CA/.fogCA.pem ]]; then
-  cert="${fogprogramdir%/}/snapins/ssl/CA/.fogCA.pem"
+else
+  for candidate in \
+    "${fogprogramdir%/}/pki/root/ca/.fogCA.pem" \
+    "/etc/fog/pki/root/ca/.fogCA.pem" \
+    "${fogprogramdir%/}/snapins/ssl/CA/.fogCA.pem"; do
+    if [[ -r $candidate ]]; then
+      cert=$candidate
+      break
+    fi
+  done
 fi
 
 # NO_WERROR=1: iPXE builds with -Werror, and newer compilers keep finding new
