@@ -10,6 +10,9 @@ on:
     tags: ['v*']
     branches: [master]
   pull_request:
+  # The merge queue tests its temporary merge ref with this event. Without it
+  # the required check never reports there, and the entry is ejected.
+  merge_group:
   workflow_dispatch:
 
 permissions:
