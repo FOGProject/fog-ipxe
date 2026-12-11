@@ -14,6 +14,14 @@ on:
   # the required check never reports there, and the entry is ejected.
   merge_group:
   workflow_dispatch:
+    inputs:
+      debug:
+        # A diagnostic build for a hardware report: upstream DEBUG= objects,
+        # e.g. "efi_init,snp,snpnet,snponly,nii". The binaries go to the run's
+        # artifacts only; a dispatch never publishes a release.
+        description: 'iPXE DEBUG= object list (empty = normal build)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -28,6 +36,7 @@ jobs:
       # publish, so every other build just needs a name that proves packaging
       # works. Went unnoticed because this repository had had no pull requests.
       PKGVER: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+      IPXE_DEBUG: ${{ inputs.debug }}
     steps:
       - uses: actions/checkout@v4
 
@@ -54,6 +63,10 @@ jobs:
         #
         # Deliberately AFTER the build and BEFORE publishing: a tag build that
         # trips this stops without cutting a release, which is the whole point.
+        #
+        # Skipped for a debug build: DEBUG= links efi_debug.o and renames the
+        # debugged objects, so it always differs from the release baseline.
+        if: env.IPXE_DEBUG == ''
         run: ./tools/check-linked-objects.sh
 
       - name: Stage Secure Boot asset set
