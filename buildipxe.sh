@@ -235,6 +235,10 @@ cp ${FOGDIR}/src-efi/config/local/usb.h config/local/
 # refuses such a build. i386 is unaffected and keeps its own default.
 make -j$(nproc) bin-i386-efi/{snp{,only},ipxe,intel,realtek}.efi ${BUILDOPTS}
 [[ $? -eq 0 ]] || exit 80
+# iPXE tracks EMBED/TRUST/CERT in .list files but not CC, and git clean -fd
+# keeps bin-* (upstream ignores it). Without this, a server that built with a
+# v3-default gcc relinks those objects on the next --rebuild-ipxe-with-my-ca.
+rm -rf bin-x86_64-efi
 make -j$(nproc) CC="${CROSS_COMPILE}gcc -march=x86-64 -mtune=generic" \
     bin-x86_64-efi/{snp{,only},ipxe,intel,realtek}.efi ${BUILDOPTS}
 [[ $? -eq 0 ]] || exit 80

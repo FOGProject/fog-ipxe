@@ -11,21 +11,32 @@
 # before iPXE prints anything (FOGProject/fogproject#2716). Nothing in the
 # build noticed, because the build machine runs the instructions fine.
 #
-# The top level of the output tree and 10secdelay/ hold x86_64 binaries;
-# i386-efi/ and arm64-efi/ are other architectures and are not checked.
+# The top level of the output tree holds the x86_64 .efi binaries; i386-efi/
+# and arm64-efi/ are other architectures, and the BIOS files are i386
+# (upstream adds -march=i386), so none of those is checked.
+#
+# AVX cannot appear: iPXE builds with -mno-sse, which turns off every AVX
+# level. The list still names it in case that flag ever goes. POPCNT and
+# CMPXCHG16B are x86-64-v2, so a v2-default toolchain is caught too.
 out="${1:-output}"
 [[ -d $out ]] || { echo "ERROR: $out not found" >&2; exit 1; }
 command -v objdump >/dev/null 2>&1 || { echo "ERROR: objdump is not installed" >&2; exit 1; }
 
-ops='shrx|shlx|sarx|rorx|andn|bextr|blsi|blsr|blsmsk|bzhi|pdep|pext|mulx|tzcnt|lzcnt|movbe|vmov[a-z0-9]*|vpxor|vpand|vpor|vzeroupper|vbroadcast[a-z0-9]*'
+ops='popcnt|cmpxchg16b|shrx|shlx|sarx|rorx|andn|bextr|blsi|blsr|blsmsk|bzhi|pdep|pext|mulx|tzcnt|lzcnt|movbe|vmov[a-z0-9]*|vpxor|vpand|vpor|vzeroupper|vbroadcast[a-z0-9]*'
 fail=0
 checked=0
 while IFS= read -r f; do
     checked=$((checked + 1))
-    hits=$(objdump -d "$f" 2>/dev/null | grep -cE "[[:space:]](${ops})[[:space:]]")
+    # An unreadable file must not pass as "no hits".
+    if ! dis=$(objdump -d "$f" 2>/dev/null); then
+        echo "FAIL     ${f#${out}/}: objdump could not disassemble it"
+        fail=1
+        continue
+    fi
+    hits=$(printf '%s\n' "$dis" | grep -cE "[[:space:]](${ops})([[:space:]]|$)")
     if [[ $hits -gt 0 ]]; then
         echo "FAIL     ${f#${out}/}: ${hits} instructions beyond x86-64 baseline"
-        objdump -d "$f" 2>/dev/null | grep -E "[[:space:]](${ops})[[:space:]]" | awk 'NR <= 3' | sed 's/^/           /'
+        printf '%s\n' "$dis" | grep -E "[[:space:]](${ops})([[:space:]]|$)" | awk 'NR <= 3' | sed 's/^/           /'
         fail=1
     else
         echo "OK       ${f#${out}/}"
