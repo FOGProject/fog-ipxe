@@ -63,6 +63,10 @@ jobs:
         #
         # Deliberately AFTER the build and BEFORE publishing: a tag build that
         # trips this stops without cutting a release, which is the whole point.
+        #
+        # Skipped for a debug build: DEBUG= links efi_debug.o and renames the
+        # debugged objects, so it always differs from the release baseline.
+        if: env.IPXE_DEBUG == ''
         run: ./tools/check-linked-objects.sh
 
       - name: Stage Secure Boot asset set
