@@ -44,6 +44,12 @@ fi
 # installs building iPXE at all. The knob is upstream's own; FOG simply never
 # passed it. Refs GH-955.
 BUILDOPTS="CERT=${cert} TRUST=${cert} NO_WERROR=1"
+# IPXE_DEBUG: upstream's DEBUG= object list, for a one-off diagnostic build
+# that a reporter runs on hardware we do not have (GH-2716). Empty by default,
+# so a normal or release build is unchanged.
+if [ -n "${IPXE_DEBUG:-}" ]; then
+  BUILDOPTS="${BUILDOPTS} DEBUG=${IPXE_DEBUG}"
+fi
 IPXEGIT="https://github.com/ipxe/ipxe"
 # Pinned to a release tag rather than tracking master. Building from whatever
 # upstream pushed that morning means two people running this script on the same
