@@ -227,7 +227,16 @@ cp ${FOGDIR}/src-efi/config/local/usb.h config/local/
 # to autoexec.ipxe rather than a second copy of every binary. 10secdelay/
 # keeps its BIOS files, which genuinely do need a separate build because BIOS
 # has no efi_autoexec_load() and therefore no script to edit.
-make -j$(nproc) bin-{i386,x86_64}-efi/{snp{,only},ipxe,intel,realtek}.efi ${BUILDOPTS}
+# x86_64 is pinned to the baseline ISA. Upstream sets no -march, so the
+# compiler's default decides, and newer toolchains (gcc 15 on ubuntu-26.04,
+# RHEL 10) default to x86-64-v3. v2.0.0-fog.10 shipped BMI2 (shrx) in every
+# x86_64 binary, and a Pentium or Celeron client faults on it before iPXE
+# prints a line (FOGProject/fogproject#2716). tools/check-x86-baseline.sh
+# refuses such a build. i386 is unaffected and keeps its own default.
+make -j$(nproc) bin-i386-efi/{snp{,only},ipxe,intel,realtek}.efi ${BUILDOPTS}
+[[ $? -eq 0 ]] || exit 80
+make -j$(nproc) CC="${CROSS_COMPILE}gcc -march=x86-64 -mtune=generic" \
+    bin-x86_64-efi/{snp{,only},ipxe,intel,realtek}.efi ${BUILDOPTS}
 [[ $? -eq 0 ]] || exit 80
 
 make -j$(nproc) CROSS_COMPILE=aarch64-linux-gnu- ARCH=arm64 bin-arm64-efi/{snp{,only},ipxe,intel,realtek}.efi ${BUILDOPTS}

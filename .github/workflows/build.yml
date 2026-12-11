@@ -69,6 +69,13 @@ jobs:
         if: env.IPXE_DEBUG == ''
         run: ./tools/check-linked-objects.sh
 
+      - name: Check x86_64 binaries stay on the baseline ISA
+        # A runner image change made gcc emit x86-64-v3 code, and v2.0.0-fog.10
+        # shipped it: Pentium and Celeron clients hang right after the NBP
+        # download (FOGProject/fogproject#2716). Runs on every build, debug
+        # included, because the debug build is what reporters run.
+        run: ./tools/check-x86-baseline.sh
+
       - name: Stage Secure Boot asset set
         # Published as a SEPARATE asset, not folded into the main tarball, for
         # two reasons: everything in the main tarball is a binary this workflow
