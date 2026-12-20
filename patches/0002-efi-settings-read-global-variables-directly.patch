@@ -1,8 +1,8 @@
 diff --git a/src/interface/efi/efi_settings.c b/src/interface/efi/efi_settings.c
-index 95fe2c0..efe39d8 100644
+index 95fe2c03c..f3574d729 100644
 --- a/src/interface/efi/efi_settings.c
 +++ b/src/interface/efi/efi_settings.c
-@@ -58,6 +58,15 @@ static int efivars_applies ( struct settings *settings __unused,
+@@ -58,6 +58,46 @@ static int efivars_applies ( struct settings *settings __unused,
  	return ( setting->scope == &efivars_scope );
  }
  
@@ -15,10 +15,41 @@ index 95fe2c0..efe39d8 100644
 + */
 +#define EFIVARS_MAX 65536
 +
++/**
++ * UEFI-defined variables that live only under the global variable GUID
++ *
++ * A fetch of one of these names reads it directly, and never walks the
++ * variable store.  FOG's default.ipxe reads SecureBoot and SetupMode on
++ * every PXE boot, so these must never reach efivars_find().
++ */
++static const char *efivars_global[] = {
++	"SecureBoot",
++	"SetupMode",
++	"AuditMode",
++	"DeployedMode",
++};
++
++/**
++ * Check for a UEFI-defined global variable name
++ *
++ * @v name		Setting name
++ * @ret is_global	Name lives only under the global variable GUID
++ */
++static int efivars_is_global ( const char *name ) {
++	unsigned int i;
++
++	for ( i = 0 ; i < ( sizeof ( efivars_global ) /
++			    sizeof ( efivars_global[0] ) ) ; i++ ) {
++		if ( strcmp ( name, efivars_global[i] ) == 0 )
++			return 1;
++	}
++	return 0;
++}
++
  /**
   * Find first matching EFI variable name
   *
-@@ -71,6 +80,7 @@ static int efivars_find ( const CHAR16 *wname, EFI_GUID *guid ) {
+@@ -71,6 +111,7 @@ static int efivars_find ( const CHAR16 *wname, EFI_GUID *guid ) {
  	CHAR16 *buf;
  	CHAR16 *tmp;
  	UINTN size;
@@ -26,7 +57,7 @@ index 95fe2c0..efe39d8 100644
  	EFI_STATUS efirc;
  	int rc;
  
-@@ -83,6 +93,14 @@ static int efivars_find ( const CHAR16 *wname, EFI_GUID *guid ) {
+@@ -83,6 +124,14 @@ static int efivars_find ( const CHAR16 *wname, EFI_GUID *guid ) {
  	/* Iterate over all veriables */
  	while ( 1 ) {
  
@@ -41,13 +72,12 @@ index 95fe2c0..efe39d8 100644
  		/* Get next variable name */
  		efirc = rs->GetNextVariableName ( &size, buf, guid );
  		if ( efirc == EFI_BUFFER_TOO_SMALL ) {
-@@ -145,9 +163,19 @@ static int efivars_fetch ( struct settings *settings __unused,
+@@ -145,10 +194,32 @@ static int efivars_fetch ( struct settings *settings __unused,
  	/* Convert name to UCS-2 */
  	efi_snprintf ( wname, sizeof ( wname ), "%s", setting->name );
  
 -	/* Find variable GUID */
 -	if ( ( rc = efivars_find ( wname, &guid ) ) != 0 )
--		goto err_find;
 +	/* Try the global variable GUID first, which needs no walk of
 +	 * the variable store.  SecureBoot, SetupMode and the other
 +	 * UEFI-defined variables all live there.
@@ -55,12 +85,25 @@ index 95fe2c0..efe39d8 100644
 +	memcpy ( &guid, &efi_global_variable, sizeof ( guid ) );
 +	size = 0;
 +	efirc = rs->GetVariable ( wname, &guid, &attrs, &size, NULL );
-+	if ( efirc != EFI_BUFFER_TOO_SMALL ) {
++	if ( ( efirc != EFI_BUFFER_TOO_SMALL ) &&
++	     efivars_is_global ( setting->name ) ) {
++
++		/* A UEFI-defined global variable that is absent is
++		 * absent: never walk the store for it, since the walk
++		 * is what hangs on firmware that never ends the list.
++		 */
++		rc = -ENOENT;
++		DBGC ( &efivars, "EFIVARS %s:%ls not present\n",
++		       efi_guid_ntoa ( &guid ), wname );
+ 		goto err_find;
+ 
++	} else if ( efirc != EFI_BUFFER_TOO_SMALL ) {
 +
 +		/* Find variable GUID */
 +		if ( ( rc = efivars_find ( wname, &guid ) ) != 0 )
 +			goto err_find;
 +	}
- 
++
  	/* Get variable length */
  	size = 0;
+ 	if ( ( efirc = rs->GetVariable ( wname, &guid, &attrs, &size,
