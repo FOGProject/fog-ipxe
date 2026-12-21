@@ -42,6 +42,9 @@ jobs:
 
       - name: Install build dependencies
         run: |
+          # Drop Microsoft's apt repo from the runner image: nothing here needs
+          # it, and its outage fails apt-get update.
+          grep -l 'packages.microsoft.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential liblzma-dev mtools xorriso isolinux \
