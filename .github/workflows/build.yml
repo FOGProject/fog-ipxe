@@ -1,6 +1,9 @@
 name: Build iPXE binaries
 
-# Push a tag to cut a release. Every other trigger builds without publishing,
+# Push a tag to cut a release. The release publishes the files that the merge
+# queue already built and checked for that same commit; it builds only when it
+# finds none. master has no trigger of its own, because each commit on it comes
+# out of the queue. Every other trigger builds without publishing,
 # so a pull request still proves the tree compiles -- which is the point of
 # moving these binaries out of fogproject in the first place: builds nobody
 # can reproduce are how the stale Makefile.housekeeping overlay and the
@@ -8,7 +11,6 @@ name: Build iPXE binaries
 on:
   push:
     tags: ['v*']
-    branches: [master]
   pull_request:
   # The merge queue tests its temporary merge ref with this event. Without it
   # the required check never reports there, and the entry is ejected.
@@ -25,6 +27,8 @@ on:
 
 permissions:
   contents: write
+  # Lets a tag build find and download the merge queue's artifacts.
+  actions: read
 
 jobs:
   build:
@@ -38,9 +42,34 @@ jobs:
       PKGVER: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
       IPXE_DEBUG: ${{ inputs.debug }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Reuse the merge queue's build of this commit
+        # Only a merge_group run counts. It ran on this repository's own queue,
+        # on exactly this commit, and passed every check below. A pull_request
+        # run is never used: a fork controls what that one uploads.
+        # Any failure here falls back to a full build.
+        id: reuse
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          run=$(gh run list --workflow build.yml --event merge_group \
+            --commit "$GITHUB_SHA" --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty') || run=
+          if [[ -n $run ]] \
+              && gh run download "$run" -n ipxe-binaries -D output \
+              && gh run download "$run" -n ipxe-secureboot -D sb-output; then
+            echo "Publishing the files of run $run"
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No usable build of $GITHUB_SHA: building"
+            rm -rf output sb-output
+          fi
 
       - name: Install build dependencies
+        if: steps.reuse.outputs.reuse != 'true'
         run: |
           # Drop Microsoft's apt repo from the runner image: nothing here needs
           # it, and its outage fails apt-get update.
@@ -52,6 +81,7 @@ jobs:
             sbsigntool
 
       - name: Build
+        if: steps.reuse.outputs.reuse != 'true'
         # No cert argument: release binaries are the generic ones. An install
         # that needs its own CA baked in builds locally, because that is a
         # per-server artifact by definition.
@@ -69,10 +99,11 @@ jobs:
         #
         # Skipped for a debug build: DEBUG= links efi_debug.o and renames the
         # debugged objects, so it always differs from the release baseline.
-        if: env.IPXE_DEBUG == ''
+        if: env.IPXE_DEBUG == '' && steps.reuse.outputs.reuse != 'true'
         run: ./tools/check-linked-objects.sh
 
       - name: Check x86_64 binaries stay on the baseline ISA
+        if: steps.reuse.outputs.reuse != 'true'
         # A runner image change made gcc emit x86-64-v3 code, and v2.0.0-fog.10
         # shipped it: Pentium and Celeron clients hang right after the NBP
         # download (FOGProject/fogproject#2716). Runs on every build, debug
@@ -80,6 +111,7 @@ jobs:
         run: ./tools/check-x86-baseline.sh
 
       - name: Stage Secure Boot asset set
+        if: steps.reuse.outputs.reuse != 'true'
         # Published as a SEPARATE asset, not folded into the main tarball, for
         # two reasons: everything in the main tarball is a binary this workflow
         # built, and these are not -- they are upstream's, republished; and a
@@ -117,13 +149,13 @@ jobs:
       - name: Upload build artefacts
         # Keeps a downloadable tree on every PR and branch build, so a change
         # can be inspected before anyone tags it.
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ipxe-binaries
           path: output/
 
       - name: Upload Secure Boot artefacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ipxe-secureboot
           path: sb-output/
