@@ -74,11 +74,26 @@ jobs:
           # Drop Microsoft's apt repo from the runner image: nothing here needs
           # it, and its outage fails apt-get update.
           grep -l 'packages.microsoft.com' /etc/apt/sources.list.d/* 2>/dev/null | xargs -r sudo rm -f
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential liblzma-dev mtools xorriso isolinux \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu perl git \
-            sbsigntool
+          pkgs=(build-essential liblzma-dev mtools xorriso isolinux
+                gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu perl git
+                sbsigntool)
+          # The runner's Azure mirror sometimes slows to a crawl: this step
+          # took over 9 minutes instead of 15 seconds, twice on 2026-12-23. So
+          # limit the download, then change to Ubuntu's main server. Only the
+          # download has a limit: stopping dpkg could break the install.
+          # Finished packages stay in apt's cache, so nothing downloads twice.
+          fetch() {
+            sudo timeout 90 apt-get update \
+              && sudo timeout 90 apt-get install -y -d --no-install-recommends "${pkgs[@]}"
+          }
+          if ! fetch; then
+            echo "::warning::The Azure mirror is slow. Changing to archive.ubuntu.com."
+            grep -rl 'azure\.archive\.ubuntu\.com' /etc/apt/apt-mirrors.txt \
+              /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null \
+              | xargs -r sudo sed -i 's|azure\.archive\.ubuntu\.com|archive.ubuntu.com|g'
+            sudo apt-get update
+          fi
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
 
       - name: Build
         if: steps.reuse.outputs.reuse != 'true'
