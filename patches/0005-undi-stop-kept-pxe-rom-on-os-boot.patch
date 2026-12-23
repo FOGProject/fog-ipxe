@@ -18,6 +18,9 @@ Do this at the end of the memory map shutdown.  All drivers have been
 removed by then, and our INT 15 handler, the last one, is gone.  A ROM
 can remove its own handlers only when ours are no longer above them.
 
+If devices are kept for the operating system, as for a SAN disk, our
+driver still uses the network card.  Leave the ROM alone then, as before.
+
 "exit" is unchanged and still returns to the ROM.  undionly.kkpxe has
 already stopped its ROM by then, and .kpxe images do not keep the PXE
 stack, so both are unchanged.
@@ -56,10 +59,14 @@ index 3a29caf4b..e37b3e0d3 100644
  
  #endif /* _UNDIPRELOAD_H */
 diff --git a/src/arch/x86/interface/pcbios/hidemem.c b/src/arch/x86/interface/pcbios/hidemem.c
-index 2b85459b6..08d37fd0c 100644
+index 2b85459b6..3c07fa408 100644
 --- a/src/arch/x86/interface/pcbios/hidemem.c
 +++ b/src/arch/x86/interface/pcbios/hidemem.c
-@@ -32,6 +32,7 @@ FILE_LICENCE ( GPL2_OR_LATER_OR_UBDL );
+@@ -29,9 +29,11 @@ FILE_LICENCE ( GPL2_OR_LATER_OR_UBDL );
+ #include <basemem.h>
+ #include <fakee820.h>
+ #include <ipxe/init.h>
++#include <ipxe/device.h>
  #include <ipxe/io.h>
  #include <ipxe/uheap.h>
  #include <ipxe/memmap.h>
@@ -67,7 +74,7 @@ index 2b85459b6..08d37fd0c 100644
  
  /** Set to true if you want to test a fake E820 map */
  #define FAKE_E820 0
-@@ -219,7 +220,7 @@ static void hide_etherboot ( void ) {
+@@ -219,7 +221,7 @@ static void hide_etherboot ( void ) {
   * Uninstalls the INT 15 handler installed by hide_etherboot(), if
   * possible.
   */
@@ -76,7 +83,7 @@ index 2b85459b6..08d37fd0c 100644
  	int rc;
  
  	/* If we have more than one hooked interrupt at this point, it
-@@ -253,11 +254,30 @@ static void unhide_etherboot ( int flags __unused ) {
+@@ -253,11 +255,33 @@ static void unhide_etherboot ( int flags __unused ) {
  	memmap_dump_all ( 1 );
  }
  
@@ -92,10 +99,13 @@ index 2b85459b6..08d37fd0c 100644
 +
 +	/* If we are booting an OS, stop any PXE ROM that we have kept.
 +	 * It can remove its interrupt handlers only when ours are gone,
-+	 * and our INT 15 handler is the last one.  All drivers have been
-+	 * removed by now, so nothing uses the ROM.
++	 * and our INT 15 handler is the last one.
++	 *
++	 * Leave the ROM alone if devices are kept for the OS, such as
++	 * the network device under a SAN disk: our driver still uses
++	 * the card that the ROM would shut down.
 +	 */
-+	if ( booting && ( &undi_stop_kept ) )
++	if ( booting && ( device_keep_count == 0 ) && ( &undi_stop_kept ) )
 +		undi_stop_kept();
 +}
 +
