@@ -15,8 +15,10 @@ did not arrive at all.  Do not inject anything for a key that has no
 BIOS equivalent.
 
 These differences from a BIOS remain, since the console layer does not
-keep the detail: the keypad keys look like the main keys, and Shift-Tab,
-Ctrl-Enter, Ctrl-Backspace, Ctrl-M and Ctrl-H look like the plain keys.
+keep the detail: the keypad keys look like the main keys.  A key with
+Shift, Ctrl or Alt can look like another key: Ctrl-M, Ctrl-J and
+Ctrl-Enter look like Enter, Ctrl-H like Backspace, Ctrl-I and Shift-Tab
+like Tab, Shift-F1 like F1, and Alt-A like A.
 
 See https://github.com/FOGProject/fog-ipxe/issues/21
 ---
