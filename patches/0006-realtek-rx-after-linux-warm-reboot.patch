@@ -1,0 +1,75 @@
+From: Matt DeVillier <matt.devillier@gmail.com>
+Subject: [realtek] Fix RX after Linux warm reboot on RTL8168G+
+
+On close/suspend/shutdown under Linux, rtl8169_cleanup() enables
+MISC.RXDV_GATED_EN for RTL8168G+ before soft-reset, which disables the
+receive data valid (RXDV) signal from the PHY to the MAC.
+
+rtl_prepare_power_down() clears it again only if WoL is armed.  With
+WoL off, the bit is left set and it survives a warm reboot.  iPXE's
+existing reset does not clear it, leaving the receive datapath dead.
+
+A warm reboot from Windows does not leave the gate set, and so does
+not break the receive datapath.
+
+Fix by clearing the bit after performing the standard chip reset.
+
+Signed-off-by: Matt DeVillier <matt.devillier@gmail.com>
+Modified-by: Michael Brown <mcb30@ipxe.org>
+Signed-off-by: Michael Brown <mcb30@ipxe.org>
+
+Upstream iPXE commit 21f9cda4d5fdaa3ccb211bdc1e19ecad391fd6af.
+Drop this patch when IPXEVER moves to a release that contains it.
+---
+
+diff --git a/src/drivers/net/realtek.c b/src/drivers/net/realtek.c
+index dcb22119..6bb18bdb 100644
+--- a/src/drivers/net/realtek.c
++++ b/src/drivers/net/realtek.c
+@@ -341,6 +341,7 @@ static struct mii_operations realtek_mii_operations = {
+  * @ret rc		Return status code
+  */
+ static int realtek_reset ( struct realtek_nic *rtl ) {
++	uint32_t misc;
+ 	unsigned int i;
+ 
+ 	/* Issue reset */
+@@ -355,6 +356,23 @@ static int realtek_reset ( struct realtek_nic *rtl ) {
+ 			continue;
+ 		}
+ 
++		/* Some models (e.g. RTL8168E+) have the ability to
++		 * disable the receive data valid (RXDV) signal from
++		 * the PHY to the MAC, and some operating systems may
++		 * leave it in a disabled state when performing a warm
++		 * reboot.  This state is left unaltered by a normal
++		 * reset, and must be cleared separately.
++		 *
++		 * This register is completely undocumented: the only
++		 * source of information is the Linux driver.
++		 *
++		 * Some other models have the Function Event register
++		 * at this offset.  Clearing bits in the Function
++		 * Event register should have no effect.
++		 */
++		misc = readl ( rtl->regs + RTL_MISC );
++		writel ( ( misc & ~RTL_MISC_RXDV_DIS ), rtl->regs + RTL_MISC );
++
+ 		return 0;
+ 	}
+ 
+diff --git a/src/drivers/net/realtek.h b/src/drivers/net/realtek.h
+index 2047664a..d848bbe0 100644
+--- a/src/drivers/net/realtek.h
++++ b/src/drivers/net/realtek.h
+@@ -187,6 +187,10 @@ enum realtek_legacy_status {
+ #define RTL_CONFIG1 0x52
+ #define RTL_CONFIG1_VPD		0x02	/**< Vital Product Data enabled */
+ 
++/** Miscellaneous Register (dword, 8168e+) */
++#define RTL_MISC 0xf0
++#define RTL_MISC_RXDV_DIS	0x00080000UL /**< Disable RX data valid */
++
+ /** Media Status Register (byte, 8139 only) */
+ #define RTL_MSR 0x58
+ #define RTL_MSR_TXFCE		0x80	/**< TX flow control enabled */
