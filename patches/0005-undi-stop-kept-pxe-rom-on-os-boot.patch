@@ -1,0 +1,120 @@
+
+From: FOG Project
+Subject: [undi] Stop a kept PXE ROM when booting an operating system
+
+A .kkpxe image keeps the PXE ROM that loaded it, so that "exit" can
+return to it.  undionly.kkpxe stops the ROM when it boots an operating
+system instead, because undionly_shutdown() clears the "keep PXE stack"
+flag.  No other .kkpxe image does: undi.c has no such step, and an image
+that uses its own network driver never touches the ROM.  The ROM's
+INT 15, INT 16 and INT 1A handlers then stay in place under the
+operating system.
+
+Patch 0003 added undi_stop_preloaded(), which makes the calls that the
+prefix left out.  Call it for an operating system boot too, if the whole
+PXE stack was kept.
+
+Do this at the end of the memory map shutdown.  All drivers have been
+removed by then, and our INT 15 handler, the last one, is gone.  A ROM
+can remove its own handlers only when ours are no longer above them.
+
+If devices are kept for the operating system, as for a SAN disk, our
+driver still uses the network card.  Leave the ROM alone then, as before.
+
+"exit" is unchanged and still returns to the ROM.  undionly.kkpxe has
+already stopped its ROM by then, and .kpxe images do not keep the PXE
+stack, so both are unchanged.
+
+See https://github.com/FOGProject/fog-ipxe/issues/22
+---
+diff --git a/src/arch/x86/drivers/net/undipreload.c b/src/arch/x86/drivers/net/undipreload.c
+index 7f8971673..3b7d97786 100644
+--- a/src/arch/x86/drivers/net/undipreload.c
++++ b/src/arch/x86/drivers/net/undipreload.c
+@@ -117,3 +117,15 @@ void undi_stop_preloaded ( void ) {
+ 	undi_stop_call ( PXENV_STOP_UNDI );
+ 	preloaded_undi.flags = 0;
+ }
++
++/**
++ * Stop preloaded UNDI device if the whole PXE stack was kept
++ *
++ * A device whose driver has already stopped it no longer has the
++ * "keep PXE stack" flag.
++ */
++void undi_stop_kept ( void ) {
++
++	if ( preloaded_undi.flags & UNDI_FL_KEEP_ALL )
++		undi_stop_preloaded();
++}
+diff --git a/src/arch/x86/include/undipreload.h b/src/arch/x86/include/undipreload.h
+index 3a29caf4b..e37b3e0d3 100644
+--- a/src/arch/x86/include/undipreload.h
++++ b/src/arch/x86/include/undipreload.h
+@@ -16,5 +16,6 @@ extern struct undi_device __data16 ( preloaded_undi );
+ #define preloaded_undi __use_data16 ( preloaded_undi )
+ 
+ extern void undi_stop_preloaded ( void ) __attribute__ (( weak ));
++extern void undi_stop_kept ( void ) __attribute__ (( weak ));
+ 
+ #endif /* _UNDIPRELOAD_H */
+diff --git a/src/arch/x86/interface/pcbios/hidemem.c b/src/arch/x86/interface/pcbios/hidemem.c
+index 2b85459b6..3c07fa408 100644
+--- a/src/arch/x86/interface/pcbios/hidemem.c
++++ b/src/arch/x86/interface/pcbios/hidemem.c
+@@ -29,9 +29,11 @@ FILE_LICENCE ( GPL2_OR_LATER_OR_UBDL );
+ #include <basemem.h>
+ #include <fakee820.h>
+ #include <ipxe/init.h>
++#include <ipxe/device.h>
+ #include <ipxe/io.h>
+ #include <ipxe/uheap.h>
+ #include <ipxe/memmap.h>
++#include <undipreload.h>
+ 
+ /** Set to true if you want to test a fake E820 map */
+ #define FAKE_E820 0
+@@ -219,7 +221,7 @@ static void hide_etherboot ( void ) {
+  * Uninstalls the INT 15 handler installed by hide_etherboot(), if
+  * possible.
+  */
+-static void unhide_etherboot ( int flags __unused ) {
++static void unhide_etherboot ( void ) {
+ 	int rc;
+ 
+ 	/* If we have more than one hooked interrupt at this point, it
+@@ -253,11 +255,33 @@ static void unhide_etherboot ( int flags __unused ) {
+ 	memmap_dump_all ( 1 );
+ }
+ 
++/**
++ * Shut down memory map hiding
++ *
++ * @v booting		System is shutting down for OS boot
++ */
++static void hidemem_shutdown ( int booting ) {
++
++	/* Unhide Etherboot */
++	unhide_etherboot();
++
++	/* If we are booting an OS, stop any PXE ROM that we have kept.
++	 * It can remove its interrupt handlers only when ours are gone,
++	 * and our INT 15 handler is the last one.
++	 *
++	 * Leave the ROM alone if devices are kept for the OS, such as
++	 * the network device under a SAN disk: our driver still uses
++	 * the card that the ROM would shut down.
++	 */
++	if ( booting && ( device_keep_count == 0 ) && ( &undi_stop_kept ) )
++		undi_stop_kept();
++}
++
+ /** Hide Etherboot startup function */
+ struct startup_fn hide_etherboot_startup_fn __startup_fn ( STARTUP_EARLY ) = {
+ 	.name = "hidemem",
+ 	.startup = hide_etherboot,
+-	.shutdown = unhide_etherboot,
++	.shutdown = hidemem_shutdown,
+ };
+ 
+ PROVIDE_MEMMAP ( int15, memmap_sync, int15_sync );
