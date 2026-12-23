@@ -152,6 +152,7 @@ initrd.o
 int13.o
 int15.o
 interface.o
+iobpad.o
 iobuf.o
 ipstat.o
 ipstat_cmd.o
