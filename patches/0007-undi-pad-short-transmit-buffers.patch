@@ -1,0 +1,35 @@
+From: Michael Brown <mcb30@ipxe.org>
+Subject: [undi] Pad transmit buffer length to work around vendor driver bugs
+
+The workaround used for UEFI in commit 926816c ("[efi] Pad transmit
+buffer length to work around vendor driver bugs") is also applicable
+to the BIOS UNDI driver.
+
+Apply the same workaround of padding the transmit I/O buffers to the
+minimum Ethernet frame length before passing them to the underlying
+UNDI driver's transmit function.
+
+Reported-by: Alexander Patrakov <patrakov@gmail.com>
+Signed-off-by: Michael Brown <mcb30@ipxe.org>
+
+Upstream iPXE commit 6d82975059272f0738192746d1083991817ef293.
+Drop this patch when IPXEVER moves to a release that contains it.
+---
+
+diff --git a/src/arch/x86/drivers/net/undinet.c b/src/arch/x86/drivers/net/undinet.c
+index 6fdc568f..204c4da0 100644
+--- a/src/arch/x86/drivers/net/undinet.c
++++ b/src/arch/x86/drivers/net/undinet.c
+@@ -493,6 +493,12 @@ static int undinet_transmit ( struct net_device *netdev,
+ 	 * transmit the next packet.
+ 	 */
+ 
++	/* Pad to minimum Ethernet length, to work around underlying
++	 * drivers that do not correctly handle frame padding
++	 * themselves.
++	 */
++	iob_pad ( iobuf, ETH_ZLEN );
++
+ 	/* Some PXE stacks are unable to cope with P_UNKNOWN, and will
+ 	 * always try to prepend a link-layer header.  Work around
+ 	 * these stacks by stripping the existing link-layer header
