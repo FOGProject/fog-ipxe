@@ -1,0 +1,194 @@
+From: FOG Project
+Subject: [bios] Inject keypresses with real scan codes
+
+ipxe.* takes the USB controllers from the BIOS, and passes the keys of a
+USB keyboard on to a local boot loader through INT 16.  It used the
+ASCII code as the scan code too: Enter was 0x0d0d, and a BIOS returns
+0x1c0d.
+
+GRUB checks the scan code of Enter, Tab, Backspace and Escape.  It took
+0x0d0d as Ctrl-M, and so ignored Enter in its menu.
+
+Use the scan code of the key on a US keyboard for every ASCII character.
+Also add the keys that were lost: Insert arrived as "~", and F1 to F4
+did not arrive at all.  Do not inject anything for a key that has no
+BIOS equivalent.
+
+These differences from a BIOS remain, since the console layer does not
+keep the detail: the keypad keys look like the main keys.  A key with
+Shift, Ctrl or Alt can look like another key: Ctrl-M, Ctrl-J and
+Ctrl-Enter look like Enter, Ctrl-H like Backspace, Ctrl-I and Shift-Tab
+like Tab, Shift-F1 like F1, and Alt-A like A.
+
+See https://github.com/FOGProject/fog-ipxe/issues/21
+---
+diff --git a/src/arch/x86/interface/pcbios/bios_console.c b/src/arch/x86/interface/pcbios/bios_console.c
+index 7263eb712..71406730f 100644
+--- a/src/arch/x86/interface/pcbios/bios_console.c
++++ b/src/arch/x86/interface/pcbios/bios_console.c
+@@ -305,6 +305,7 @@ struct bios_key {
+ 
+ /** Mapping from BIOS scan codes to iPXE key codes */
+ static const struct bios_key bios_keys[] = {
++	BIOS_KEY ( 0x52, KEY_IC ),
+ 	BIOS_KEY ( 0x53, KEY_DC ),
+ 	BIOS_KEY ( 0x48, KEY_UP ),
+ 	BIOS_KEY ( 0x50, KEY_DOWN ),
+@@ -314,6 +315,10 @@ static const struct bios_key bios_keys[] = {
+ 	BIOS_KEY ( 0x4f, KEY_END ),
+ 	BIOS_KEY ( 0x49, KEY_PPAGE ),
+ 	BIOS_KEY ( 0x51, KEY_NPAGE ),
++	BIOS_KEY ( 0x3b, KEY_F1 ),
++	BIOS_KEY ( 0x3c, KEY_F2 ),
++	BIOS_KEY ( 0x3d, KEY_F3 ),
++	BIOS_KEY ( 0x3e, KEY_F4 ),
+ 	BIOS_KEY ( 0x3f, KEY_F5 ),
+ 	BIOS_KEY ( 0x40, KEY_F6 ),
+ 	BIOS_KEY ( 0x41, KEY_F7 ),
+@@ -480,6 +485,70 @@ struct console_driver bios_console __console_driver = {
+ 	.usage = CONSOLE_PCBIOS,
+ };
+ 
++/** Mapping from ASCII characters to BIOS scan codes
++ *
++ * This is the position of each character on a US keyboard.  Control
++ * characters that have a key of their own (Backspace, Tab, Enter and
++ * Escape) use the scan code of that key.
++ */
++static const uint8_t bios_ascii_scancodes[128] = {
++	/* 0x00 - 0x1f: control characters */
++	0x00, 0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22,
++	0x0e, 0x0f, 0x1c, 0x25, 0x26, 0x1c, 0x31, 0x18,
++	0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11,
++	0x2d, 0x15, 0x2c, 0x01, 0x2b, 0x1b, 0x07, 0x0c,
++	/* 0x20 - 0x3f:  !"#$%&'()*+,-./0123456789:;<=>? */
++	0x39, 0x02, 0x28, 0x04, 0x05, 0x06, 0x08, 0x28,
++	0x0a, 0x0b, 0x09, 0x0d, 0x33, 0x0c, 0x34, 0x35,
++	0x0b, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
++	0x09, 0x0a, 0x27, 0x27, 0x33, 0x0d, 0x34, 0x35,
++	/* 0x40 - 0x5f: @A-Z[\]^_ */
++	0x03, 0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22,
++	0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
++	0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11,
++	0x2d, 0x15, 0x2c, 0x1a, 0x2b, 0x1b, 0x07, 0x0c,
++	/* 0x60 - 0x7f: `a-z{|}~ and Ctrl-Backspace */
++	0x29, 0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22,
++	0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
++	0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11,
++	0x2d, 0x15, 0x2c, 0x1a, 0x2b, 0x1b, 0x29, 0x0e,
++};
++
++/**
++ * Convert iPXE key to BIOS keypress
++ *
++ * @v key		iPXE key code
++ * @ret keypress	BIOS keypress, or zero if there is no equivalent
++ */
++static uint16_t bios_keypress ( unsigned int key ) {
++	unsigned int rkey;
++	unsigned int i;
++
++	/* Handle ASCII characters.  Some boot loaders (e.g. GRUB)
++	 * check the scan code as well as the character.
++	 */
++	if ( key < ( sizeof ( bios_ascii_scancodes ) /
++		     sizeof ( bios_ascii_scancodes[0] ) ) )
++		return ( ( bios_ascii_scancodes[key] << 8 ) | key );
++
++	/* Handle other single-byte characters, which have no scan code */
++	if ( key <= 0xff )
++		return key;
++
++	/* Handle special keys */
++	if ( key >= KEY_MIN ) {
++		rkey = KEY_REL ( key );
++		for ( i = 0 ; i < ( sizeof ( bios_keys ) /
++				    sizeof ( bios_keys[0] ) ) ; i++ ) {
++			if ( bios_keys[i].rkey == rkey )
++				return ( bios_keys[i].scancode << 8 );
++		}
++	}
++
++	DBGC ( &bios_console, "BIOS cannot inject key %#x\n", key );
++	return 0;
++}
++
+ /**
+  * Inject keypresses
+  *
+@@ -487,9 +556,6 @@ struct console_driver bios_console __console_driver = {
+  */
+ static __asmcall __used void bios_inject ( struct i386_all_regs *ix86 ) {
+ 	unsigned int discard_a;
+-	unsigned int scancode;
+-	unsigned int rkey;
+-	unsigned int i;
+ 	uint16_t keypress;
+ 	int key;
+ 
+@@ -527,20 +593,9 @@ static __asmcall __used void bios_inject ( struct i386_all_regs *ix86 ) {
+ 			key = '\r';
+ 
+ 		/* Convert to keypress */
+-		keypress = ( ( key << 8 ) | key );
+-
+-		/* Handle special keys */
+-		if ( key >= KEY_MIN ) {
+-			rkey = KEY_REL ( key );
+-			for ( i = 0 ; i < ( sizeof ( bios_keys ) /
+-					    sizeof ( bios_keys[0] ) ) ; i++ ) {
+-				if ( bios_keys[i].rkey == rkey ) {
+-					scancode = bios_keys[i].scancode;
+-					keypress = ( scancode << 8 );
+-					break;
+-				}
+-			}
+-		}
++		keypress = bios_keypress ( key );
++		if ( ! keypress )
++			goto done;
+ 
+ 		/* Inject keypress */
+ 		DBGC ( &bios_console, "BIOS injecting keypress %04x\n",
+@@ -551,6 +606,7 @@ static __asmcall __used void bios_inject ( struct i386_all_regs *ix86 ) {
+ 					 "m" ( bios_inject_lock ) );
+ 	}
+ 
++ done:
+ 	/* Release injection lock */
+ 	bios_inject_lock--;
+ }
+diff --git a/src/drivers/usb/usbkbd.c b/src/drivers/usb/usbkbd.c
+index dd1b7ed21..90873fced 100644
+--- a/src/drivers/usb/usbkbd.c
++++ b/src/drivers/usb/usbkbd.c
+@@ -96,10 +96,10 @@ static unsigned int usbkbd_map ( unsigned int keycode, unsigned int modifiers,
+ 	} else if ( keycode <= USBKBD_KEY_UP ) {
+ 		/* Special keys */
+ 		static const unsigned int special[] = {
+-			0, 0, 0, 0, 0, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9,
+-			KEY_F10, KEY_F11, KEY_F12, 0, 0, 0, KEY_IC, KEY_HOME,
+-			KEY_PPAGE, KEY_DC, KEY_END, KEY_NPAGE, KEY_RIGHT,
+-			KEY_LEFT, KEY_DOWN, KEY_UP
++			0, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6,
++			KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12,
++			0, 0, 0, KEY_IC, KEY_HOME, KEY_PPAGE, KEY_DC, KEY_END,
++			KEY_NPAGE, KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP
+ 		};
+ 		key = special[ keycode - USBKBD_KEY_CAPS_LOCK ];
+ 	} else if ( keycode <= USBKBD_KEY_PAD_ENTER ) {
+diff --git a/src/include/ipxe/keys.h b/src/include/ipxe/keys.h
+index b2a62744e..b07775154 100644
+--- a/src/include/ipxe/keys.h
++++ b/src/include/ipxe/keys.h
+@@ -113,6 +113,10 @@ FILE_SECBOOT ( PERMITTED );
+ #define KEY_DC		KEY_ANSI ( 3, '~' )	/**< Delete */
+ #define KEY_PPAGE	KEY_ANSI ( 5, '~' )	/**< Page up */
+ #define KEY_NPAGE	KEY_ANSI ( 6, '~' )	/**< Page down */
++#define KEY_F1		KEY_ANSI ( 11, '~' )	/**< F1 */
++#define KEY_F2		KEY_ANSI ( 12, '~' )	/**< F2 */
++#define KEY_F3		KEY_ANSI ( 13, '~' )	/**< F3 */
++#define KEY_F4		KEY_ANSI ( 14, '~' )	/**< F4 */
+ #define KEY_F5		KEY_ANSI ( 15, '~' )	/**< F5 */
+ #define KEY_F6		KEY_ANSI ( 17, '~' )	/**< F6 */
+ #define KEY_F7		KEY_ANSI ( 18, '~' )	/**< F7 */
