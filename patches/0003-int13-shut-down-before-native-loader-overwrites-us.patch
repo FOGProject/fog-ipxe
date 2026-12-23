@@ -5,11 +5,12 @@ Subject: [int13] Shut down before a native boot loader overwrites us
 sector and leaves iPXE resident, with INT 15 and INT 16 hooked to code
 at the top of base memory.
 
-The Windows PCAT boot sector loads "bootmgr" as one block at 0x20000 and
-does not check the top of free base memory.  The current Windows 11
-bootmgr is 497890 bytes, so it ends at 0x998e2.  undionly.kkpxe chained
-from a PXE ROM can have its real-mode segment at 0x98c80.  bootmgr
-overwrites it, and the next INT 15 jumps into bootmgr's data and hangs.
+The Windows PCAT boot sector loads "bootmgr" one sector at a time into
+one contiguous area from 0x20000, and does not check the top of free
+base memory.  The current Windows 11 bootmgr is 497890 bytes, so it ends
+at 0x998e2.  undionly.kkpxe chained from a PXE ROM can have its
+real-mode segment at 0x98c80.  bootmgr overwrites it, and the next
+INT 15 jumps into bootmgr's data and hangs.
 
 While a native drive boots, hook INT 13 and check the buffer of each
 read.  If a read is about to overwrite our base memory, first do the
@@ -17,12 +18,137 @@ same shutdown as "exit": this unhooks our interrupts, stops the network
 devices, and returns the USB host controllers to the BIOS.  Then let the
 read go ahead.
 
-A boot loader that does not overwrite us sees no change: USB keyboards
-still work through INT 16, our memory stays hidden, and INT 18 or INT 19
-still returns to the script.  Boots with a SAN device are unchanged.
+A .kkpxe image also keeps the PXE ROM that loaded it, and a .kpxe image
+keeps the UNDI part of it.  The ROM can sit low enough to be overwritten
+too, with its own INT 15 or INT 1A hooks still in place.  So also make
+the calls that stop the ROM and that the prefix left out: a .pxe image
+makes the same calls, in the same order, at startup.  An image with a
+native driver makes them after its driver has used the card.  For this,
+undi.c now leaves a kept ROM intact on removal, as undionly.c does.
+
+A boot loader that does not overwrite us keeps everything it had: USB
+keyboards work through INT 16, our memory stays hidden, and INT 18 or
+INT 19 returns to the script.  A loader that does overwrite us loses
+that return at the first such read.  Each INT 13 read (AH=02 and AH=42)
+now switches the CPU mode and back, as our INT 15 and INT 16 hooks
+already do.  Boots with a SAN device are unchanged.
 
 See https://github.com/FOGProject/fogproject/issues/3345
 ---
+diff --git a/src/arch/x86/drivers/net/undi.c b/src/arch/x86/drivers/net/undi.c
+index 87c93c3b4..b522f4c6d 100644
+--- a/src/arch/x86/drivers/net/undi.c
++++ b/src/arch/x86/drivers/net/undi.c
+@@ -118,7 +118,15 @@ static void undipci_remove ( struct pci_device *pci ) {
+ 	struct undi_device *undi = pci_get_drvdata ( pci );
+ 
+ 	undinet_remove ( undi );
+-	undi_unload ( undi );
++
++	/* Return the preloaded UNDI device intact if it is still
++	 * running, otherwise unload it.
++	 */
++	if ( undi->flags & UNDI_FL_KEEP_ALL ) {
++		memcpy ( &preloaded_undi, undi, sizeof ( preloaded_undi ) );
++	} else {
++		undi_unload ( undi );
++	}
+ 	free ( undi );
+ 	pci_set_drvdata ( pci, NULL );
+ }
+diff --git a/src/arch/x86/drivers/net/undipreload.c b/src/arch/x86/drivers/net/undipreload.c
+index fca771843..7f8971673 100644
+--- a/src/arch/x86/drivers/net/undipreload.c
++++ b/src/arch/x86/drivers/net/undipreload.c
+@@ -23,7 +23,9 @@
+ 
+ FILE_LICENCE ( GPL2_OR_LATER_OR_UBDL );
+ 
++#include <string.h>
+ #include <realmode.h>
++#include <pxe.h>
+ #include <undipreload.h>
+ 
+ /** @file
+@@ -40,3 +42,78 @@ FILE_LICENCE ( GPL2_OR_LATER_OR_UBDL );
+  * claim this device must zero out this data structure.
+  */
+ struct undi_device __data16 ( preloaded_undi );
++
++/** Parameter block for stopping the preloaded UNDI device */
++static struct s_PXENV_UNLOAD_STACK __bss16 ( undi_stop_params );
++#define undi_stop_params __use_data16 ( undi_stop_params )
++
++/** Entry point for stopping the preloaded UNDI device */
++static SEGOFF16_t __bss16 ( undi_stop_entry );
++#define undi_stop_entry __use_data16 ( undi_stop_entry )
++
++/**
++ * Issue PXE API call to preloaded UNDI device
++ *
++ * @v function		API call number
++ */
++static void undi_stop_call ( unsigned int function ) {
++	unsigned int discard_b;
++	unsigned int discard_D;
++	unsigned int exit;
++
++	/* All API calls used have only a status, or a status and a
++	 * reserved area.
++	 */
++	memset ( &undi_stop_params, 0, sizeof ( undi_stop_params ) );
++	__asm__ __volatile__ ( REAL_CODE ( "pushl %%ebp\n\t" /* gcc bug */
++					   "pushw %%es\n\t"
++					   "pushw %%di\n\t"
++					   "pushw %%bx\n\t"
++					   "lcall *undi_stop_entry\n\t"
++					   "addw $6, %%sp\n\t"
++					   "popl %%ebp\n\t" /* gcc bug */ )
++			       : "=a" ( exit ), "=b" ( discard_b ),
++				 "=D" ( discard_D )
++			       : "b" ( function ),
++				 "D" ( __from_data16 ( &undi_stop_params ) )
++			       : "ecx", "edx", "esi", "memory" );
++	exit &= 0xffff;
++	DBGC ( &preloaded_undi, "UNDI preloaded device call %04x %s (exit "
++	       "%04x status %04x)\n", function,
++	       ( ( exit || undi_stop_params.Status ) ? "failed" : "ok" ),
++	       exit, undi_stop_params.Status );
++}
++
++/**
++ * Stop preloaded UNDI device
++ *
++ * This completes whatever the PXE prefix did not do because we were
++ * asked to keep the PXE stack or the UNDI driver, with the same calls
++ * in the same order.  There is no way to exit via the PXE stack
++ * afterwards.
++ */
++void undi_stop_preloaded ( void ) {
++
++	/* Do nothing if there is no preloaded device, or if it has
++	 * already been stopped.  The prefix sets the flags even if it
++	 * finds no PXE stack, so check for an entry point too.
++	 */
++	if ( ! ( ( preloaded_undi.flags & UNDI_FL_STARTED ) &&
++		 preloaded_undi.entry.segment ) )
++		return;
++	undi_stop_entry = preloaded_undi.entry;
++
++	/* Leave NIC in a safe state.  Do not use PXENV_UNDI_CLEANUP:
++	 * the remaining calls need not be available after it.
++	 */
++	if ( preloaded_undi.flags & UNDI_FL_INITIALIZED )
++		undi_stop_call ( PXENV_UNDI_SHUTDOWN );
++
++	/* Unload base code, if kept */
++	if ( preloaded_undi.flags & UNDI_FL_KEEP_ALL )
++		undi_stop_call ( PXENV_UNLOAD_STACK );
++
++	/* Unload UNDI driver */
++	undi_stop_call ( PXENV_STOP_UNDI );
++	preloaded_undi.flags = 0;
++}
 diff --git a/src/arch/x86/image/bootsector.c b/src/arch/x86/image/bootsector.c
 index 67dad04f8..d9f589f22 100644
 --- a/src/arch/x86/image/bootsector.c
@@ -72,8 +198,19 @@ index c5d35aae3..7592b809c 100644
 +extern void bootsector_unhook ( void );
  
  #endif /* _BOOTSECTOR_H */
+diff --git a/src/arch/x86/include/undipreload.h b/src/arch/x86/include/undipreload.h
+index 57f493cec..3a29caf4b 100644
+--- a/src/arch/x86/include/undipreload.h
++++ b/src/arch/x86/include/undipreload.h
+@@ -15,4 +15,6 @@ FILE_LICENCE ( GPL2_OR_LATER_OR_UBDL );
+ extern struct undi_device __data16 ( preloaded_undi );
+ #define preloaded_undi __use_data16 ( preloaded_undi )
+ 
++extern void undi_stop_preloaded ( void ) __attribute__ (( weak ));
++
+ #endif /* _UNDIPRELOAD_H */
 diff --git a/src/arch/x86/interface/pcbios/int13.c b/src/arch/x86/interface/pcbios/int13.c
-index 3fb25d261..c80a13260 100644
+index 3fb25d261..1a45d5e40 100644
 --- a/src/arch/x86/interface/pcbios/int13.c
 +++ b/src/arch/x86/interface/pcbios/int13.c
 @@ -37,6 +37,8 @@ FILE_LICENCE ( GPL2_OR_LATER_OR_UBDL );
@@ -81,11 +218,11 @@ index 3fb25d261..c80a13260 100644
  #include <ipxe/eltorito.h>
  #include <ipxe/memmap.h>
 +#include <ipxe/init.h>
-+#include <ipxe/iso9660.h>
++#include <undipreload.h>
  #include <realmode.h>
  #include <bios.h>
  #include <biosint.h>
-@@ -1507,6 +1509,122 @@ static int int13_load_eltorito ( unsigned int drive, struct segoff *address ) {
+@@ -1507,6 +1509,220 @@ static int int13_load_eltorito ( unsigned int drive, struct segoff *address ) {
  	return 0;
  }
  
@@ -102,8 +239,104 @@ index 3fb25d261..c80a13260 100644
 +/** Assembly wrapper */
 +extern void int13_native_wrapper ( void );
 +
-+/** Block size of native drive being booted */
-+static size_t int13_native_blksize;
++/** Maximum block size of a native drive
++ *
++ * This is also the block size to assume if a drive does not report
++ * one: too large a block size can cause only an early shutdown.
++ */
++#define INT13_NATIVE_MAX_BLKSIZE 4096
++
++/** Drive parameters buffer for native drives */
++static struct int13_disk_parameters __bss16 ( int13_native_params );
++#define int13_native_params __use_data16 ( int13_native_params )
++
++/**
++ * Get block size used for extended reads from native drive
++ *
++ * @v drive		Drive number
++ * @ret blksize		Block size
++ */
++static size_t int13_native_blksize ( unsigned int drive ) {
++	unsigned int discard_a;
++	uint8_t error;
++	size_t blksize;
++
++	/* Use INT 13, 48 to get drive parameters */
++	memset ( &int13_native_params, 0, sizeof ( int13_native_params ) );
++	int13_native_params.bufsize =
++		offsetof ( typeof ( int13_native_params ), dpte );
++	__asm__ __volatile__ ( REAL_CODE ( "stc\n\t"
++					   "sti\n\t"
++					   "int $0x13\n\t"
++					   "sti\n\t" /* BIOS bugs */
++					   "setc %b0\n\t" )
++			       : "=q" ( error ), "=a" ( discard_a )
++			       : "a" ( INT13_GET_EXTENDED_PARAMETERS << 8 ),
++				 "d" ( drive ),
++				 "S" ( __from_data16 ( &int13_native_params ) )
++			       : "memory" );
++	blksize = int13_native_params.sector_size;
++	if ( error || ( blksize < INT13_BLKSIZE ) )
++		blksize = INT13_NATIVE_MAX_BLKSIZE;
++
++	return blksize;
++}
++
++/**
++ * Check if a native read would overwrite our base memory
++ *
++ * @v start		Start address of data buffer
++ * @v count		Number of blocks
++ * @v blksize		Block size
++ * @ret overlaps	Read would overwrite our base memory
++ */
++static int int13_native_overlaps ( uint64_t start, uint32_t count,
++				   size_t blksize ) {
++	physaddr_t rm_text = ( rm_cs << 4 );
++	physaddr_t rm_data = ( rm_ds << 4 );
++	uint64_t end = ( start + ( ( ( uint64_t ) count ) * blksize ) );
++
++	return ( ( ( start < ( rm_text + _text16_memsz ) ) &&
++		   ( end > rm_text ) ) ||
++		 ( ( start < ( rm_data + _data16_memsz ) ) &&
++		   ( end > rm_data ) ) );
++}
++
++/**
++ * Check if a native extended read would overwrite our base memory
++ *
++ * @v addr		Disk address packet
++ * @v blksize		Block size
++ * @ret overlaps	Read would overwrite our base memory
++ *
++ * BIOSes differ in which fields they use, so check every reading of
++ * the packet that its size allows.
++ */
++static int int13_native_extended_overlaps ( struct int13_disk_address *addr,
++					    size_t blksize ) {
++	uint32_t count;
++
++	/* Check segment:offset buffer.  Some BIOSes treat the block
++	 * count as 16 bits wide.
++	 */
++	count = ( addr->count | ( addr->reserved_b << 8 ) );
++	if ( int13_native_overlaps ( ( ( addr->buffer.segment << 4 ) +
++				       addr->buffer.offset ),
++				     count, blksize ) )
++		return 1;
++
++	/* Check flat buffer, if present and used */
++	if ( addr->bufsize < offsetof ( typeof ( *addr ), long_count ) )
++		return 0;
++	if ( ( addr->count == 0xff ) &&
++	     ( addr->bufsize >= offsetof ( typeof ( *addr ), reserved_c ) ) ) {
++		count = addr->long_count;
++	} else if ( ! ( ( addr->buffer.segment == 0xffff ) &&
++			( addr->buffer.offset == 0xffff ) ) ) {
++		return 0;
++	}
++	return int13_native_overlaps ( addr->buffer_phys, count, blksize );
++}
 +
 +/**
 + * Check for a native read that would overwrite our base memory
@@ -111,25 +344,22 @@ index 3fb25d261..c80a13260 100644
 + * @v ix86		Registers as passed to INT 13
 + *
 + * We hide our base memory from the system memory map, but not all boot
-+ * loaders check.  The Windows PCAT boot sectors load "bootmgr" as one
-+ * block from 0x20000, and "bootmgr" is now large enough to reach us.
-+ * Our interrupt handlers would then be replaced by the boot loader's
-+ * data while the interrupt vectors still point to them.
++ * loaders check.  The Windows PCAT boot sectors load "bootmgr" to one
++ * contiguous area from 0x20000, and "bootmgr" is now large enough to
++ * reach us.  Our interrupt handlers would then be replaced by the boot
++ * loader's data while the interrupt vectors still point to them.
 + *
 + * Shut down completely, just before the read takes place.  This is
-+ * the same shutdown as when exiting to the BIOS: it unhooks our
-+ * interrupts, stops our hardware, and releases any USB controllers.
++ * the same shutdown as when exiting to the BIOS (it unhooks our
++ * interrupts, stops our hardware, and releases any USB controllers),
++ * except that any PXE ROM is also stopped.
 + * We cannot be returned to after this point, and so must also unhook
 + * INT 18 and INT 19.
 + */
 +static __asmcall __used void int13_native ( struct i386_all_regs *ix86 ) {
 +	struct int13_disk_address addr;
-+	physaddr_t rm_text = ( rm_cs << 4 );
-+	physaddr_t rm_data = ( rm_ds << 4 );
-+	uint64_t start;
-+	uint64_t len;
 +
-+	/* Identify data buffer */
++	/* Do nothing unless we are about to be overwritten */
 +	if ( ix86->regs.ah == INT13_EXTENDED_READ ) {
 +		memset ( &addr, 0, sizeof ( addr ) );
 +		copy_from_real ( &addr, ix86->segs.ds, ix86->regs.si,
@@ -138,30 +368,35 @@ index 3fb25d261..c80a13260 100644
 +			addr.bufsize = sizeof ( addr );
 +		copy_from_real ( &addr, ix86->segs.ds, ix86->regs.si,
 +				 addr.bufsize );
-+		start = ( ( addr.buffer.segment << 4 ) + addr.buffer.offset );
-+		if ( ( addr.buffer.segment == 0xffff ) &&
-+		     ( addr.buffer.offset == 0xffff ) )
-+			start = addr.buffer_phys;
-+		len = ( addr.count * int13_native_blksize );
++		/* Ask for the block size only if it can matter */
++		if ( ! int13_native_extended_overlaps ( &addr,
++						INT13_NATIVE_MAX_BLKSIZE ) )
++			return;
++		if ( ! int13_native_extended_overlaps ( &addr,
++				int13_native_blksize ( ix86->regs.dl ) ) )
++			return;
 +	} else {
-+		start = ( ( ix86->segs.es << 4 ) + ix86->regs.bx );
-+		len = ( ix86->regs.al * INT13_BLKSIZE );
++		/* Non-extended reads always use 512-byte blocks */
++		if ( ! int13_native_overlaps ( ( ( ix86->segs.es << 4 ) +
++						 ix86->regs.bx ),
++					       ix86->regs.al, INT13_BLKSIZE ) )
++			return;
 +	}
-+
-+	/* Do nothing unless we are about to be overwritten */
-+	if ( ! ( ( ( start < ( rm_text + _text16_memsz ) ) &&
-+		   ( ( start + len ) > rm_text ) ) ||
-+		 ( ( start < ( rm_data + _data16_memsz ) ) &&
-+		   ( ( start + len ) > rm_data ) ) ) )
-+		return;
-+	DBGC ( &int13_native_vector, "INT13 shutting down before read to "
-+	       "[%08llx,%08llx)\n", start, ( start + len ) );
++	DBGC ( &int13_native_vector, "INT13 drive %02x shutting down before "
++	       "read (function %02x)\n", ix86->regs.dl, ix86->regs.ah );
 +
 +	/* Shut down */
 +	unhook_bios_interrupt ( 0x13, ( intptr_t ) int13_native_wrapper,
 +				&int13_native_vector );
 +	bootsector_unhook();
 +	shutdown_exit();
++
++	/* Stop the PXE ROM, if we have kept it.  It is usually located
++	 * directly above us, and so is about to be overwritten too.
++	 * We must have unhooked our own interrupts first.
++	 */
++	if ( &undi_stop_preloaded )
++		undi_stop_preloaded();
 +}
 +
 +/**
@@ -208,7 +443,7 @@ index 3fb25d261..c80a13260 100644
  /**
   * Attempt to boot from an INT 13 drive
   *
-@@ -1519,17 +1637,25 @@ static int int13_load_eltorito ( unsigned int drive, struct segoff *address ) {
+@@ -1519,11 +1735,16 @@ static int int13_load_eltorito ( unsigned int drive, struct segoff *address ) {
   * capture an attempt by the MBR to boot the next device.  (This is
   * the closest thing to a return path from an MBR).
   *
@@ -225,19 +460,7 @@ index 3fb25d261..c80a13260 100644
  	int rc;
  
  	/* Look for a usable boot sector */
--	if ( ( ( rc = int13_load_mbr ( drive, &address ) ) != 0 ) &&
--	     ( ( rc = int13_load_eltorito ( drive, &address ) ) != 0 ) )
--		return rc;
-+	int13_native_blksize = INT13_BLKSIZE;
-+	if ( ( rc = int13_load_mbr ( drive, &address ) ) != 0 ) {
-+		int13_native_blksize = ISO9660_BLKSIZE;
-+		if ( ( rc = int13_load_eltorito ( drive, &address ) ) != 0 )
-+			return rc;
-+	}
- 
- 	/* Dump out memory map prior to boot, if memmap debugging is
- 	 * enabled.  Not required for program flow, but we have so
-@@ -1538,9 +1664,18 @@ static int int13_boot ( unsigned int drive,
+@@ -1538,9 +1759,18 @@ static int int13_boot ( unsigned int drive,
  	 */
  	memmap_dump_all ( 1 );
  
