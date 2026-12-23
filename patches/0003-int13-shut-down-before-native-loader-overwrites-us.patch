@@ -1,0 +1,260 @@
+From: FOG Project
+Subject: [int13] Shut down before a native boot loader overwrites us
+
+"sanboot --drive 0x80" with no SAN URI jumps to the local disk's boot
+sector and leaves iPXE resident, with INT 15 and INT 16 hooked to code
+at the top of base memory.
+
+The Windows PCAT boot sector loads "bootmgr" as one block at 0x20000 and
+does not check the top of free base memory.  The current Windows 11
+bootmgr is 497890 bytes, so it ends at 0x998e2.  undionly.kkpxe chained
+from a PXE ROM can have its real-mode segment at 0x98c80.  bootmgr
+overwrites it, and the next INT 15 jumps into bootmgr's data and hangs.
+
+While a native drive boots, hook INT 13 and check the buffer of each
+read.  If a read is about to overwrite our base memory, first do the
+same shutdown as "exit": this unhooks our interrupts, stops the network
+devices, and returns the USB host controllers to the BIOS.  Then let the
+read go ahead.
+
+A boot loader that does not overwrite us sees no change: USB keyboards
+still work through INT 16, our memory stays hidden, and INT 18 or INT 19
+still returns to the script.  Boots with a SAN device are unchanged.
+
+See https://github.com/FOGProject/fogproject/issues/3345
+---
+diff --git a/src/arch/x86/image/bootsector.c b/src/arch/x86/image/bootsector.c
+index 67dad04f8..d9f589f22 100644
+--- a/src/arch/x86/image/bootsector.c
++++ b/src/arch/x86/image/bootsector.c
+@@ -53,6 +53,20 @@ static struct segoff int19_vector;
+ /** Restart point for INT 18 or 19 */
+ extern void bootsector_exec_fail ( void );
+ 
++/**
++ * Unhook INTs 18 and 19
++ *
++ * A boot sector that has already been started can no longer return
++ * via call_bootsector() after this point.
++ */
++void bootsector_unhook ( void ) {
++
++	unhook_bios_interrupt ( 0x18, ( intptr_t ) bootsector_exec_fail,
++				&int18_vector );
++	unhook_bios_interrupt ( 0x19, ( intptr_t ) bootsector_exec_fail,
++				&int19_vector );
++}
++
+ /**
+  * Jump to preloaded bootsector
+  *
+@@ -132,10 +146,7 @@ int call_bootsector ( unsigned int segment, unsigned int offset,
+ 	DBG ( "Booted disk returned via INT 18 or 19\n" );
+ 
+ 	/* Unhook INTs 18 and 19 */
+-	unhook_bios_interrupt ( 0x18, ( intptr_t ) bootsector_exec_fail,
+-				&int18_vector );
+-	unhook_bios_interrupt ( 0x19, ( intptr_t ) bootsector_exec_fail,
+-				&int19_vector );
+-	
++	bootsector_unhook();
++
+ 	return -ECANCELED;
+ }
+diff --git a/src/arch/x86/include/bootsector.h b/src/arch/x86/include/bootsector.h
+index c5d35aae3..7592b809c 100644
+--- a/src/arch/x86/include/bootsector.h
++++ b/src/arch/x86/include/bootsector.h
+@@ -10,5 +10,6 @@ FILE_LICENCE ( GPL2_OR_LATER_OR_UBDL );
+ 
+ extern int call_bootsector ( unsigned int segment, unsigned int offset,
+ 			     unsigned int drive );
++extern void bootsector_unhook ( void );
+ 
+ #endif /* _BOOTSECTOR_H */
+diff --git a/src/arch/x86/interface/pcbios/int13.c b/src/arch/x86/interface/pcbios/int13.c
+index 3fb25d261..c80a13260 100644
+--- a/src/arch/x86/interface/pcbios/int13.c
++++ b/src/arch/x86/interface/pcbios/int13.c
+@@ -37,6 +37,8 @@ FILE_LICENCE ( GPL2_OR_LATER_OR_UBDL );
+ #include <ipxe/pci.h>
+ #include <ipxe/eltorito.h>
+ #include <ipxe/memmap.h>
++#include <ipxe/init.h>
++#include <ipxe/iso9660.h>
+ #include <realmode.h>
+ #include <bios.h>
+ #include <biosint.h>
+@@ -1507,6 +1509,122 @@ static int int13_load_eltorito ( unsigned int drive, struct segoff *address ) {
+ 	return 0;
+ }
+ 
++/* The linker defines these symbols for us */
++extern size_t ABS_SYMBOL ( _text16_memsz );
++#define _text16_memsz ABS_VALUE ( _text16_memsz )
++extern size_t ABS_SYMBOL ( _data16_memsz );
++#define _data16_memsz ABS_VALUE ( _data16_memsz )
++
++/** Vector for chaining to native INT 13 handler */
++static struct segoff __text16 ( int13_native_vector );
++#define int13_native_vector __use_text16 ( int13_native_vector )
++
++/** Assembly wrapper */
++extern void int13_native_wrapper ( void );
++
++/** Block size of native drive being booted */
++static size_t int13_native_blksize;
++
++/**
++ * Check for a native read that would overwrite our base memory
++ *
++ * @v ix86		Registers as passed to INT 13
++ *
++ * We hide our base memory from the system memory map, but not all boot
++ * loaders check.  The Windows PCAT boot sectors load "bootmgr" as one
++ * block from 0x20000, and "bootmgr" is now large enough to reach us.
++ * Our interrupt handlers would then be replaced by the boot loader's
++ * data while the interrupt vectors still point to them.
++ *
++ * Shut down completely, just before the read takes place.  This is
++ * the same shutdown as when exiting to the BIOS: it unhooks our
++ * interrupts, stops our hardware, and releases any USB controllers.
++ * We cannot be returned to after this point, and so must also unhook
++ * INT 18 and INT 19.
++ */
++static __asmcall __used void int13_native ( struct i386_all_regs *ix86 ) {
++	struct int13_disk_address addr;
++	physaddr_t rm_text = ( rm_cs << 4 );
++	physaddr_t rm_data = ( rm_ds << 4 );
++	uint64_t start;
++	uint64_t len;
++
++	/* Identify data buffer */
++	if ( ix86->regs.ah == INT13_EXTENDED_READ ) {
++		memset ( &addr, 0, sizeof ( addr ) );
++		copy_from_real ( &addr, ix86->segs.ds, ix86->regs.si,
++				 offsetof ( typeof ( addr ), lba ) );
++		if ( addr.bufsize > sizeof ( addr ) )
++			addr.bufsize = sizeof ( addr );
++		copy_from_real ( &addr, ix86->segs.ds, ix86->regs.si,
++				 addr.bufsize );
++		start = ( ( addr.buffer.segment << 4 ) + addr.buffer.offset );
++		if ( ( addr.buffer.segment == 0xffff ) &&
++		     ( addr.buffer.offset == 0xffff ) )
++			start = addr.buffer_phys;
++		len = ( addr.count * int13_native_blksize );
++	} else {
++		start = ( ( ix86->segs.es << 4 ) + ix86->regs.bx );
++		len = ( ix86->regs.al * INT13_BLKSIZE );
++	}
++
++	/* Do nothing unless we are about to be overwritten */
++	if ( ! ( ( ( start < ( rm_text + _text16_memsz ) ) &&
++		   ( ( start + len ) > rm_text ) ) ||
++		 ( ( start < ( rm_data + _data16_memsz ) ) &&
++		   ( ( start + len ) > rm_data ) ) ) )
++		return;
++	DBGC ( &int13_native_vector, "INT13 shutting down before read to "
++	       "[%08llx,%08llx)\n", start, ( start + len ) );
++
++	/* Shut down */
++	unhook_bios_interrupt ( 0x13, ( intptr_t ) int13_native_wrapper,
++				&int13_native_vector );
++	bootsector_unhook();
++	shutdown_exit();
++}
++
++/**
++ * Hook INT 13 handler for native drives
++ *
++ */
++static void int13_native_hook ( void ) {
++
++	/* Assembly wrapper to call int13_native() for reads.
++	 *
++	 * The vector for the next handler is placed on the stack in
++	 * advance, since int13_native() may unhook this handler.
++	 */
++	__asm__ __volatile__ (
++		TEXT16_CODE ( "\nint13_native_wrapper:\n\t"
++			      "cmpb %0, %%ah\n\t"
++			      "je 1f\n\t"
++			      "cmpb %1, %%ah\n\t"
++			      "je 1f\n\t"
++			      "ljmp *%%cs:int13_native_vector\n\t"
++			      "\n1:\n\t"
++			      "pushw %%cs:( int13_native_vector + 2 )\n\t"
++			      "pushw %%cs:int13_native_vector\n\t"
++			      "pushfw\n\t"
++			      VIRT_CALL ( int13_native )
++			      "popfw\n\t"
++			      "lret\n\t" )
++		: : "i" ( INT13_READ_SECTORS ), "i" ( INT13_EXTENDED_READ ) );
++
++	hook_bios_interrupt ( 0x13, ( intptr_t ) int13_native_wrapper,
++			      &int13_native_vector );
++}
++
++/**
++ * Unhook INT 13 handler for native drives
++ *
++ */
++static void int13_native_unhook ( void ) {
++
++	unhook_bios_interrupt ( 0x13, ( intptr_t ) int13_native_wrapper,
++				&int13_native_vector );
++}
++
+ /**
+  * Attempt to boot from an INT 13 drive
+  *
+@@ -1519,17 +1637,25 @@ static int int13_load_eltorito ( unsigned int drive, struct segoff *address ) {
+  * capture an attempt by the MBR to boot the next device.  (This is
+  * the closest thing to a return path from an MBR).
+  *
++ * If we are not providing any SAN devices, then nothing needs us once
++ * the boot sector is running.  INT 13 is hooked so that we can shut
++ * down if a boot loader is about to overwrite us.
++ *
+  * Note that this function can never return success, by definition.
+  */
+ static int int13_boot ( unsigned int drive,
+ 			struct san_boot_config *config __unused ) {
+ 	struct segoff address;
++	int native = ( ! have_sandevs() );
+ 	int rc;
+ 
+ 	/* Look for a usable boot sector */
+-	if ( ( ( rc = int13_load_mbr ( drive, &address ) ) != 0 ) &&
+-	     ( ( rc = int13_load_eltorito ( drive, &address ) ) != 0 ) )
+-		return rc;
++	int13_native_blksize = INT13_BLKSIZE;
++	if ( ( rc = int13_load_mbr ( drive, &address ) ) != 0 ) {
++		int13_native_blksize = ISO9660_BLKSIZE;
++		if ( ( rc = int13_load_eltorito ( drive, &address ) ) != 0 )
++			return rc;
++	}
+ 
+ 	/* Dump out memory map prior to boot, if memmap debugging is
+ 	 * enabled.  Not required for program flow, but we have so
+@@ -1538,9 +1664,18 @@ static int int13_boot ( unsigned int drive,
+ 	 */
+ 	memmap_dump_all ( 1 );
+ 
++	/* Watch for being overwritten, if applicable */
++	if ( native )
++		int13_native_hook();
++
+ 	/* Jump to boot sector */
+-	if ( ( rc = call_bootsector ( address.segment, address.offset,
+-				      drive ) ) != 0 ) {
++	rc = call_bootsector ( address.segment, address.offset, drive );
++
++	/* Stop watching for being overwritten, if applicable */
++	if ( native )
++		int13_native_unhook();
++
++	if ( rc != 0 ) {
+ 		DBGC ( drive, "INT13 drive %02x boot returned: %s\n",
+ 		       drive, strerror ( rc ) );
+ 		return rc;
