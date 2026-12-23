@@ -31,7 +31,9 @@ keyboards work through INT 16, our memory stays hidden, and INT 18 or
 INT 19 returns to the script.  A loader that does overwrite us loses
 that return at the first such read.  Each INT 13 read (AH=02 and AH=42)
 now switches the CPU mode and back, as our INT 15 and INT 16 hooks
-already do.  Boots with a SAN device are unchanged.
+already do.  A large AH=42 read near us also makes us ask the BIOS for
+the block size of that drive first.  Boots with a SAN device are
+unchanged.
 
 See https://github.com/FOGProject/fogproject/issues/3345
 ---
